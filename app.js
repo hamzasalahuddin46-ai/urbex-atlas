@@ -599,6 +599,25 @@
     return null;
   }
 
+  /* English if there is one; otherwise the name most languages agree on,
+     which is usually the local name (e.g. "Orzesze Zawada" rather than the
+     Dutch "station Orzesze Zawada"). Many places have no English label. */
+  function pickLabel(labels) {
+    if (!labels) return null;
+    var prefer = ["en", "mul", "en-gb", "en-us", "en-ca"];
+    for (var i = 0; i < prefer.length; i++) {
+      if (labels[prefer[i]] && labels[prefer[i]].value) return labels[prefer[i]].value;
+    }
+    var counts = {}, best = null;
+    Object.keys(labels).forEach(function (lang) {
+      var v = labels[lang] && labels[lang].value;
+      if (!v) return;
+      counts[v] = (counts[v] || 0) + 1;
+      if (!best || counts[v] > counts[best]) best = v;
+    });
+    return best;
+  }
+
   async function enrichLabels(spots, signal) {
     var ids = [];
     var seen = {};
@@ -613,14 +632,14 @@
       var batch = ids.slice(i, i + chunk);
       var url = "https://www.wikidata.org/w/api.php?action=wbgetentities&ids=" +
         batch.join("|") +
-        "&format=json&props=labels|descriptions|sitelinks|claims&languages=en|mul&sitefilter=enwiki&origin=*";
+        "&format=json&props=labels|descriptions|sitelinks|claims&sitefilter=enwiki&origin=*";
       try {
         var data = await fetchJson(url, {}, 15000, signal);
         var ents = data.entities || {};
         Object.keys(ents).forEach(function (id) {
           var ent = ents[id];
           if (!ent || ent.missing) return;
-          var label = (ent.labels && ((ent.labels.en && ent.labels.en.value) || (ent.labels.mul && ent.labels.mul.value))) || null;
+          var label = pickLabel(ent.labels);
           var desc = (ent.descriptions && ent.descriptions.en && ent.descriptions.en.value) || null;
           var wiki = null;
           if (ent.sitelinks && ent.sitelinks.enwiki && ent.sitelinks.enwiki.title) {
