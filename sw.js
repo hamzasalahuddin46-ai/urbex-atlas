@@ -1,5 +1,5 @@
 /* App-shell cache only: never cache map tiles, SPARQL, Overpass, or other APIs. */
-const CACHE = "vestige-shell-v13";
+const CACHE = "vestige-shell-v14";
 const SHELL = [
   "./",
   "./index.html",

@@ -9,7 +9,6 @@
 
   var PHONE_MQ = "(max-width: 768px), (max-height: 539px)";
   var RESULT_CAP = 300;
-  var NOMINATIM_WAIT = 700;
   var FAV_KEY = "vestige.favorites.v1";
   var AI_KEY = "vestige.ai.v1";
   var GEO_KEY = "vestige.geo.granted.v1";
@@ -87,7 +86,7 @@
     { id: "north-america", name: "North America", south: 7, north: 72, west: -168, east: -52 },
     { id: "south-america", name: "South America", south: -56, north: 13, west: -82, east: -34 },
     { id: "oceania", name: "Oceania", south: -47, north: 5, west: 110, east: 180 },
-    { id: "antarctica", name: "Antarctica", south: -85, north: -60, west: -180, east: 180 }
+    { id: "antarctica", name: "Antarctica", south: -85, north: -60, west: -180, east: 180, sparse: true }
   ];
 
   var OVERPASS_ENDPOINTS = [
@@ -151,15 +150,6 @@
 
   function isPhone() {
     return window.matchMedia(PHONE_MQ).matches;
-  }
-
-  function debounce(fn, ms) {
-    var t = null;
-    return function () {
-      var args = arguments, self = this;
-      clearTimeout(t);
-      t = setTimeout(function () { fn.apply(self, args); }, ms);
-    };
   }
 
   function fmtNum(n) {
@@ -488,6 +478,36 @@
     );
   }
 
+  /* Types first, then filter by coordinate. The box service above first gathers
+     every item with coordinates in the box, which times out on large, dense areas
+     (a 10° tile over Europe takes ~19 s). This shape answers whole continents in
+     ~4–16 s because it stops at LIMIT, but it is slow on small or sparse areas,
+     so it is only used for large searches. */
+  function typesFirstSparql(b) {
+    var typeList = Object.keys(TYPE_INFO).map(function (q) { return "wd:" + q; }).join(" ");
+    var useList = Object.keys(USE_VALUES).map(function (q) { return "wd:" + q; }).join(" ");
+    var lonFilter = b.west <= b.east
+      ? "?lon > " + fmtNum(b.west) + " && ?lon < " + fmtNum(b.east)
+      : "(?lon > " + fmtNum(b.west) + " || ?lon < " + fmtNum(b.east) + ")";
+    return (
+      "SELECT ?i ?lat ?lon ?t ?use ?image WHERE {\n" +
+      "  {\n" +
+      "    ?i wdt:P31 ?t .\n" +
+      "    VALUES ?t { " + typeList + " }\n" +
+      "  } UNION {\n" +
+      "    ?i wdt:P5817 ?use .\n" +
+      "    VALUES ?use { " + useList + " }\n" +
+      "  }\n" +
+      "  ?i p:P625/psv:P625 [ wikibase:geoLatitude ?lat ; wikibase:geoLongitude ?lon ] .\n" +
+      "  FILTER(?lat > " + fmtNum(b.south) + " && ?lat < " + fmtNum(b.north) + " && " + lonFilter + ")\n" +
+      "  FILTER NOT EXISTS { ?i wdt:P576 ?dissolved }\n" +
+      "  FILTER NOT EXISTS { ?i wdt:P5817 wd:" + DEMOLISHED_QID + " }\n" +
+      "  FILTER NOT EXISTS { ?i wdt:P31 wd:Q19860854 }\n" +
+      "  OPTIONAL { ?i wdt:P18 ?image . }\n" +
+      "}\nLIMIT 400"
+    );
+  }
+
   function resolveType(tQid, useQid) {
     if (tQid && TYPE_INFO[tQid]) return TYPE_INFO[tQid];
     if (tQid && P31_FALLBACK[tQid]) {
@@ -505,7 +525,10 @@
     for (var i = 0; i < bindings.length; i++) {
       var row = bindings[i];
       var qid = qidFromUri(row.i && row.i.value);
-      var pt = parsePoint(row.coord && row.coord.value);
+      var pt = row.coord
+        ? parsePoint(row.coord.value)
+        : (row.lat && row.lon ? { lat: parseFloat(row.lat.value), lon: parseFloat(row.lon.value) } : null);
+      if (pt && (isNaN(pt.lat) || isNaN(pt.lon))) pt = null;
       if (!qid || !pt) continue;
       var tQid = qidFromUri(row.t && row.t.value);
       var useQid = qidFromUri(row.use && row.use.value);
@@ -532,8 +555,8 @@
     return out;
   }
 
-  async function sparqlBox(bbox, timeout, signal) {
-    var q = leanSparql(bbox);
+  async function sparqlBox(bbox, timeout, signal, typesFirst) {
+    var q = typesFirst ? typesFirstSparql(bbox) : leanSparql(bbox);
     var url = "https://query.wikidata.org/sparql?query=" + encodeURIComponent(q) + "&format=json";
     var data = await fetchJson(url, {
       headers: { Accept: "application/sparql-results+json" }
@@ -651,24 +674,20 @@
     });
   }
 
-  async function queryWikidata(bbox, signal, onProgress) {
-    var tiles;
-    if (shouldTile(bbox)) tiles = makeTiles(bbox, 10);
-    else tiles = [bbox];
+  async function queryWikidata(bbox, signal, onProgress, opts) {
+    opts = opts || {};
+    var large = shouldTile(bbox);
+    var tiles = large ? makeTiles(bbox, 10) : [bbox];
 
     var collected = [];
     var seen = {};
     var failed = [];
 
-    async function runTile(tile, timeout) {
-      var rows = await sparqlBox(tile, timeout, signal);
+    function take(rows, maxPer) {
       var added = 0;
       for (var i = 0; i < rows.length; i++) {
         var k = rows[i].qid;
         if (seen[k]) continue;
-        var maxPer = tiles.length > 8 ? 50 : tiles.length > 1 ? 120 : RESULT_CAP;
-        var fromThis = rows.slice(0, i + 1).filter(function (r) { return true; });
-        /* count already taken from this tile via added */
         if (added >= maxPer) break;
         if (collected.length >= RESULT_CAP) break;
         seen[k] = true;
@@ -678,18 +697,40 @@
       return added;
     }
 
+    async function runTile(tile, timeout) {
+      var rows = await sparqlBox(tile, timeout, signal);
+      var maxPer = tiles.length > 8 ? 50 : tiles.length > 1 ? 120 : RESULT_CAP;
+      return take(rows, maxPer);
+    }
+
+    /* Large areas: one types-first query usually answers the whole area.
+       Sparse areas (opts.sparse) skip it, since it is slow when matches are rare;
+       if it fails or times out, fall back to the box tiles below. */
+    if (large && !opts.sparse) {
+      try {
+        if (onProgress) onProgress(0.15, "Searching " + (state.searchLabel || "this area") + "…");
+        take(await sparqlBox(bbox, 30000, signal, true), RESULT_CAP);
+      } catch (e) {
+        if (e.name === "AbortError") throw e;
+      }
+      if (collected.length) tiles = [];
+    }
+
+    var singleFailed = false;
     if (tiles.length === 1) {
       try {
         if (onProgress) onProgress(0.15, "Querying Wikidata…");
         await runTile(tiles[0], 22000);
       } catch (e) {
         if (e.name === "AbortError") throw e;
-        tiles = makeTiles(bbox, 6);
+        singleFailed = true;
       }
     }
 
-    if (collected.length < RESULT_CAP && (tiles.length > 1 || !Object.keys(seen).length)) {
-      if (tiles.length === 1) tiles = makeTiles(bbox, 6);
+    /* Tile only when there are several tiles, or the single query failed.
+       An empty single-tile answer is a real "nothing here", not a reason to retry. */
+    if (collected.length < RESULT_CAP && (tiles.length > 1 || singleFailed)) {
+      if (singleFailed) tiles = makeTiles(bbox, 6);
       var done = 0;
       var total = tiles.length;
       var cursor = 0;
@@ -1108,6 +1149,11 @@
     var bbox = opts.bbox;
     state.searchLabel = label;
     state.continentId = opts.continentId || null;
+    Array.prototype.forEach.call(document.querySelectorAll("#continent-row .chip"), function (x, i) {
+      var on = !!state.continentId && CONTINENTS[i] && CONTINENTS[i].id === state.continentId;
+      x.classList.toggle("is-on", on);
+      x.setAttribute("aria-pressed", on ? "true" : "false");
+    });
     state.selected = null;
     closeDetail();
     state.spots = [];
@@ -1143,9 +1189,10 @@
       var smallEnoughForOverpass = latSpan < 5 && lonSpan < 5;
 
       var wdPromise = queryWikidata(bbox, ctrl.signal, function (frac, msg) {
+        if (state.abort !== ctrl) return;
         showProgress(true, frac, msg);
         setStatus(msg);
-      });
+      }, { sparse: !!opts.sparse });
 
       var osmPromise = null;
       if (smallEnoughForOverpass) {
@@ -1165,6 +1212,8 @@
         renderSpots(spots, bbox, label, { osmCount: osm.length });
       }
     } catch (e) {
+      /* A newer search replaced this one: leave the UI to it. */
+      if (state.abort !== ctrl) return;
       if (e.name === "AbortError") {
         setStatus("Search cancelled.");
       } else {
@@ -1172,8 +1221,11 @@
         setStatus("Could not finish that search. " + (e.message || "Please try again."), true);
       }
     } finally {
-      showProgress(false);
-      $("btn-cancel").hidden = true;
+      if (state.abort === ctrl) {
+        showProgress(false);
+        $("btn-cancel").hidden = true;
+        state.abort = null;
+      }
     }
   }
 
@@ -1449,10 +1501,8 @@
     var m = state.markers[spotKey(spot)];
     if (m) {
       m.setIcon(pinIcon(true, spot.typeId));
-      if (fromMap) { /* already on map */ }
-      else {
+      if (!fromMap) {
         state.map.flyTo([spot.lat, spot.lon], Math.max(state.map.getZoom(), 13), { duration: reduceMotion() ? 0 : 0.7 });
-        if (m.getElement) { /* ok */ }
       }
     }
     var body = $("detail-body");
@@ -2435,15 +2485,8 @@
     var form = $("search-form");
     var input = $("search-input");
 
-    var debounced = debounce(function () {
-      var q = input.value.trim();
-      if (q.length < 2) return;
-      runSearch({ query: q });
-    }, NOMINATIM_WAIT);
-
-    input.addEventListener("input", function () {
-      if (input.value.trim().length >= 2) debounced();
-    });
+    /* Search on submit only. Searching while typing fired full searches for partial
+       words and broke Nominatim's usage policy (no autocomplete-style queries). */
     form.addEventListener("submit", function (e) {
       e.preventDefault();
       var q = input.value.trim();
@@ -2489,7 +2532,8 @@
         runSearch({
           bbox: { south: c.south, north: c.north, west: c.west, east: c.east },
           label: c.name,
-          continentId: c.id
+          continentId: c.id,
+          sparse: !!c.sparse
         });
       });
       row.appendChild(b);
