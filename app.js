@@ -94,7 +94,6 @@
     "https://overpass.kumi.systems/api/interpreter",
     "https://overpass.private.coffee/api/interpreter"
   ];
-  var overpassLastGood = null;
 
   var SAFETY_TEXT =
     "These listings come from public open data and are not permission to enter. " +
@@ -344,7 +343,7 @@
   }
 
   function saveFavorites() {
-    try { localStorage.setItem(FAV_KEY, JSON.stringify(state.favorites)); } catch (e) { /* quota */ }
+    try { localStorage.setItem(FAV_KEY, JSON.stringify(state.favorites, function (k, v) { return k === "dist" ? undefined : v; })); } catch (e) { /* quota */ }
   }
 
   function isFav(spot) {
@@ -504,7 +503,7 @@
       "  FILTER NOT EXISTS { ?i wdt:P5817 wd:" + DEMOLISHED_QID + " }\n" +
       "  FILTER NOT EXISTS { ?i wdt:P31 wd:Q19860854 }\n" +
       "  OPTIONAL { ?i wdt:P18 ?image . }\n" +
-      "}\nLIMIT 400"
+      "}\nLIMIT 1000"
     );
   }
 
@@ -693,6 +692,38 @@
     });
   }
 
+  /* Wikidata returns matches in no useful order. From up to ~1000 candidates,
+     keep the best `cap`: places with a photo and a specific type first, spread
+     across a 12x12 grid so one dense country does not fill the whole list. */
+  function pickBest(rows, b, cap) {
+    if (rows.length <= cap) return rows;
+    var lonSpan = b.east - b.west;
+    if (lonSpan < 0) lonSpan += 360;
+    var cellLat = Math.max((b.north - b.south) / 12, 0.01);
+    var cellLon = Math.max(lonSpan / 12, 0.01);
+    function score(r) { return (r.image ? 2 : 0) + (TYPE_INFO[r.typeQid] ? 1 : 0); }
+    var cells = {};
+    rows.forEach(function (r) {
+      var lon = r.lon - b.west;
+      if (lon < 0) lon += 360;
+      var key = Math.floor((r.lat - b.south) / cellLat) + ":" + Math.floor(lon / cellLon);
+      (cells[key] = cells[key] || []).push(r);
+    });
+    var queues = Object.keys(cells).map(function (k) {
+      return cells[k].sort(function (a, c) { return score(c) - score(a); });
+    });
+    /* Round-robin over cells; within a round, better places first. */
+    var out = [];
+    while (out.length < cap) {
+      var round = [];
+      queues.forEach(function (q) { if (q.length) round.push(q.shift()); });
+      if (!round.length) break;
+      round.sort(function (a, c) { return score(c) - score(a); });
+      for (var i = 0; i < round.length && out.length < cap; i++) out.push(round[i]);
+    }
+    return out;
+  }
+
   async function queryWikidata(bbox, signal, onProgress, opts) {
     opts = opts || {};
     var large = shouldTile(bbox);
@@ -728,7 +759,7 @@
     if (large && !opts.sparse) {
       try {
         if (onProgress) onProgress(0.15, "Searching " + (state.searchLabel || "this area") + "…");
-        take(await sparqlBox(bbox, 30000, signal, true), RESULT_CAP);
+        take(pickBest(await sparqlBox(bbox, 30000, signal, true), bbox, RESULT_CAP), RESULT_CAP);
       } catch (e) {
         if (e.name === "AbortError") throw e;
       }
@@ -887,49 +918,43 @@
     return out;
   }
 
+  /* Ask every mirror at once and use the first good answer. Trying them one
+     after another meant up to 3 x 16 s of "Checking OpenStreetMap…" when the
+     main server was busy. The losers are aborted as soon as one wins. */
   async function queryOverpass(bbox, parentSignal) {
-    var q = overpassQuery(bbox);
-    var lastErr = null;
-    var list = OVERPASS_ENDPOINTS.slice();
-    if (overpassLastGood) {
-      list = [overpassLastGood].concat(list.filter(function (e) { return e !== overpassLastGood; }));
-    }
-    for (var i = 0; i < list.length; i++) {
-      if (parentSignal && parentSignal.aborted) throw new DOMException("Aborted", "AbortError");
-      var ep = list[i];
-      var ctrl = new AbortController();
-      var timedOut = false;
-      var timer = setTimeout(function () {
-        timedOut = true;
-        try { ctrl.abort(); } catch (err) { /* */ }
-      }, 16000);
-      function onParentAbort() {
-        try { ctrl.abort(); } catch (err) { /* */ }
-      }
-      if (parentSignal) parentSignal.addEventListener("abort", onParentAbort);
-      try {
-        var res = await fetch(ep, {
+    if (parentSignal && parentSignal.aborted) throw new DOMException("Aborted", "AbortError");
+    var body = "data=" + encodeURIComponent(overpassQuery(bbox));
+    var ctrls = OVERPASS_ENDPOINTS.map(function () { return new AbortController(); });
+    function abortAll() { ctrls.forEach(function (c) { try { c.abort(); } catch (e) { /* */ } }); }
+    var timer = setTimeout(abortAll, 20000);
+    if (parentSignal) parentSignal.addEventListener("abort", abortAll);
+    try {
+      var data = await Promise.any(OVERPASS_ENDPOINTS.map(function (ep, i) {
+        return fetch(ep, {
           method: "POST",
           headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
-          body: "data=" + encodeURIComponent(q),
-          signal: ctrl.signal
+          body: body,
+          signal: ctrls[i].signal
+        }).then(function (res) {
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          return res.json();
+        }).then(function (json) {
+          if (!json || !Array.isArray(json.elements)) throw new Error("bad response");
+          if (json.remark && /runtime error|timed out/i.test(json.remark) && !json.elements.length) {
+            throw new Error(json.remark);
+          }
+          return json;
         });
-        if (!res.ok) throw new Error("HTTP " + res.status);
-        var data = await res.json();
-        overpassLastGood = ep;
-        return parseOverpass(data);
-      } catch (e) {
-        /* Parent cancelled the search: stop. Per-endpoint timeout, CORS,
-           TypeError (failed to fetch), and HTTP errors: try the next host. */
-        var parentAborted = parentSignal && parentSignal.aborted;
-        if (parentAborted) throw new DOMException("Aborted", "AbortError");
-        lastErr = timedOut ? new Error("timeout " + ep) : e;
-      } finally {
-        clearTimeout(timer);
-        if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
-      }
+      }));
+      return parseOverpass(data);
+    } catch (e) {
+      if (parentSignal && parentSignal.aborted) throw new DOMException("Aborted", "AbortError");
+      throw new Error("Overpass unavailable");
+    } finally {
+      clearTimeout(timer);
+      abortAll();
+      if (parentSignal) parentSignal.removeEventListener("abort", abortAll);
     }
-    throw lastErr || new Error("Overpass unavailable");
   }
 
   function mergeSpots(wd, osm) {
@@ -1168,6 +1193,7 @@
     var bbox = opts.bbox;
     state.searchLabel = label;
     state.continentId = opts.continentId || null;
+    state.center = opts.center || null;
     Array.prototype.forEach.call(document.querySelectorAll("#continent-row .chip"), function (x, i) {
       var on = !!state.continentId && CONTINENTS[i] && CONTINENTS[i].id === state.continentId;
       x.classList.toggle("is-on", on);
@@ -1195,6 +1221,8 @@
           return;
         }
         bbox = searchAreaBBox(geo);
+        /* Distance from a country's or state's midpoint means nothing. */
+        state.center = shouldTile(bbox) ? null : { lat: geo.lat, lon: geo.lon };
         label = geo.label;
         state.searchLabel = label;
       }
@@ -1248,8 +1276,20 @@
     }
   }
 
+  function fmtDistance(m) {
+    if (m < 1000) return Math.round(m / 10) * 10 + " m";
+    return (m < 10000 ? (m / 1000).toFixed(1) : Math.round(m / 1000)) + " km";
+  }
+
   function renderSpots(spots, bbox, label, extra) {
     extra = extra || {};
+    /* City and Near-me searches: closest first. Continents keep their ranking. */
+    if (state.center) {
+      spots.forEach(function (s) { s.dist = haversine(state.center, s); });
+      spots = spots.slice().sort(function (a, b) { return a.dist - b.dist; });
+    } else {
+      spots.forEach(function (s) { delete s.dist; });
+    }
     state.spots = spots;
     $("filters").hidden = spots.length === 0 && state.typeFilter === "all";
     if (spots.length) $("filters").hidden = false;
@@ -1368,6 +1408,7 @@
         '<span class="type-tag"><span class="type-dot" style="--pin:' +
         typeColor(s.typeId) + '"></span>' + esc(s.typeLabel) + "</span>" +
         (s.yearAbandoned || s.yearBuilt ? " " + recordYearHTML(s) : "") +
+        (s.dist != null ? ((s.yearAbandoned || s.yearBuilt) ? ' <span class="record-year" aria-hidden="true">·</span>' : "") + ' <span class="record-year">' + esc(fmtDistance(s.dist)) + " away</span>" : "") +
         "<h3>" + esc(s.name) + "</h3>" +
         (s.description ? "<p>" + esc(s.description) + "</p>" : "") +
         "</div>" +
@@ -1439,7 +1480,7 @@
     var parts = [];
     if (spot.yearAbandoned) parts.push('<span class="record-year">Abandoned ' + esc(String(spot.yearAbandoned)) + "</span>");
     if (spot.yearBuilt) parts.push('<span class="record-year">Built ' + esc(String(spot.yearBuilt)) + "</span>");
-    return parts.join(" ");
+    return parts.join(' <span class="record-year" aria-hidden="true">·</span> ');
   }
 
 
@@ -1540,7 +1581,9 @@
       '<h2 id="detail-title">' + esc(spot.name) + "</h2>" +
       '<p class="detail-meta"><span class="entry-no">' + esc(entryNoLabel(spot)) + "</span>" +
       '<span class="type-tag">' + esc(spot.typeLabel) + "</span> " +
-      recordYearHTML(spot) + "</p>" +
+      recordYearHTML(spot) +
+      (spot.dist != null ? ((spot.yearAbandoned || spot.yearBuilt) ? ' <span class="record-year" aria-hidden="true">·</span>' : "") +
+        ' <span class="record-year">' + esc(fmtDistance(spot.dist)) + " away</span>" : "") + "</p>" +
       (spot.description ? '<p class="detail-desc">' + esc(spot.description) + "</p>" : "") +
       '<p class="coords">' + esc(Number(spot.lat).toFixed(5) + ", " + Number(spot.lon).toFixed(5)) + "</p>" +
       '<div class="btn-row">' +
@@ -1611,7 +1654,8 @@
         pushGuide(
           "Hi — I am the Urbex Guide. Ask me about gear, photography, history, or staying safe. " +
           "I will only help with legal, permitted visits. I will not help anyone break in or evade security." +
-          (state.selected ? " I can see you have “" + state.selected.name + "” open." : "")
+          (state.selected ? " I can see you have “" + state.selected.name + "” open." : "") +
+          "\n\nMessages go to a third-party AI service (see Settings), so please leave out personal details."
         );
       } catch (err) { console.error(err); }
     }
@@ -1924,6 +1968,9 @@
       "<p>Vestige is an open urbex atlas. It finds abandoned and historic places from " +
       "<strong>Wikidata</strong> and <strong>OpenStreetMap</strong> — not by scraping other urbex sites. " +
       "Maps use OpenStreetMap, Esri, CARTO, and optional Mapbox layers. Nothing here requires you to create an account.</p>" +
+      "<h3>Privacy</h3><p>Favorites and settings stay in this browser. Searches go to Nominatim, Wikidata and OpenStreetMap. " +
+      "Urbex Guide messages go to Pollinations, a third-party AI service, together with the place you have open; " +
+      "you can use your own AI provider in Settings instead.</p>" +
       "<h3>Safety and the law</h3><p>" + esc(SAFETY_TEXT) + "</p>" +
       "<h3>On your iPhone</h3><p>Open this site in Safari, tap the Share button, then <strong>Add to Home Screen</strong>. Vestige opens like an app, without the browser chrome.</p>" +
       "<h3>Data credits</h3><p>Place data © OpenStreetMap contributors (ODbL) and Wikidata (CC0). " +
@@ -1935,7 +1982,10 @@
     var ai = loadAI();
     openModal(
       '<h2 id="modal-title">Settings</h2>' +
-      "<p>The Urbex Guide uses a key-free public endpoint by default. If you would rather use your own OpenAI-compatible API, add it here. The key is stored only in this browser (localStorage) and is never sent anywhere except the URL you provide.</p>" +
+      "<p>By default the Urbex Guide is answered by <strong>Pollinations</strong> (text.pollinations.ai), a free third-party AI service. " +
+      "Your messages are sent to it, along with the area you searched and the place you have open (name, type and coordinates). " +
+      "Do not include personal details in the chat. If you would rather use your own OpenAI-compatible API, add it here. " +
+      "The key is stored only in this browser (localStorage) and is sent only to the URL you provide.</p>" +
       '<form id="settings-form">' +
       '<div class="field"><label for="ai-url">API base URL</label>' +
       '<input id="ai-url" type="url" inputmode="url" placeholder="https://api.openai.com/v1" value="' + esc(ai.baseUrl || "") + '">' +
@@ -2528,7 +2578,7 @@
         startWatching({ fly: false, silent: true });
         var d = 0.35;
         var bbox = { south: lat - d, north: lat + d, west: lon - d, east: lon + d };
-        runSearch({ bbox: bbox, label: "Near me" });
+        runSearch({ bbox: bbox, label: "Near me", center: { lat: lat, lon: lon } });
       }, function (err) {
         $("btn-near").setAttribute("aria-pressed", "false");
         toast(err && err.code === 1 ? geoDeniedTip() : "Could not read your location.");
@@ -2541,7 +2591,7 @@
       b.type = "button";
       b.className = "chip";
       b.textContent = c.name;
-      b.setAttribute("role", "option");
+      b.setAttribute("aria-pressed", "false");
       b.addEventListener("click", function () {
         Array.prototype.forEach.call(row.querySelectorAll(".chip"), function (x) {
           x.classList.toggle("is-on", x === b);
@@ -2654,6 +2704,8 @@
         else if (!$("detail").hidden) closeDetail();
         else if (!$("layer-menu").hidden) {
           $("layer-menu").hidden = true;
+          $("btn-layers").setAttribute("aria-expanded", "false");
+          $("btn-layers").focus();
         }
       }
     });
